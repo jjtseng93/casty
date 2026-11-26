@@ -101,6 +101,32 @@ test('screencast keeps Chromium max limits plus crop extension and never display
  }finally{session.cleanup();}
 });
 
+for (const [Browser, updates] of [['Buninu/0.12.0',true], ['HeadlessChrome/142.0.0.0',false]]) {
+ test(`encoded capture handles in-flight frame notifications from ${Browser}`, async () => {
+  const {EventEmitter}=await import('node:events');
+  const client=new EventEmitter(), frames=[], pending=[];
+  client.versionInfo={Browser};
+  client.send=async method=>method==='Page.captureScreenshot'
+    ? new Promise(resolve=>pending.push(resolve)) : {};
+  const stream=await startScreencast(client,{width:800,height:600,format:'png',onFrame:data=>frames.push(data)});
+  try {
+   expect(pending).toHaveLength(1);
+   for(let sessionId=1;sessionId<=5;sessionId++) client.emit('Page.screencastFrame',{sessionId});
+   expect(pending).toHaveLength(1);
+   pending.shift()({data:'old'});
+   await Bun.sleep(50);
+   expect(frames).toEqual(['old']);
+   expect(pending).toHaveLength(updates?1:0);
+   if (updates) {
+    pending.shift()({data:'latest'});
+    await Bun.sleep(50);
+    expect(frames).toEqual(['old','latest']);
+    expect(pending).toHaveLength(0);
+   }
+  } finally {stream.cleanup();}
+ });
+}
+
 test('navigation invalidation drops one raw capture without permanently changing format',async()=>{
  const f=fixture();let failure=null;const formats=[];
  try{
@@ -113,7 +139,7 @@ test('navigation invalidation drops one raw capture without permanently changing
  }finally{f.close();}
 });
 
-test('only raw streams request notification-only updates and fallback clears the option', async () => {
+test('raw streams with unknown engines request notification-only updates and fallback clears the option', async () => {
  const {EventEmitter}=await import('node:events');
  const client=new EventEmitter(),calls=[],frames=[];
  client.send=async(method,params)=>{calls.push({method,params});return {};};
@@ -128,6 +154,29 @@ test('only raw streams request notification-only updates and fallback clears the
   expect(calls.filter(c=>c.method==='Page.startScreencast').at(-1).params.clip).toEqual({x:0,y:0,width:200,height:150,scale:1});
   expect(frames).toContain('full-png');expect(frames).not.toContain('notification-placeholder');
  }finally{stream.cleanup();}
+});
+
+test('encoded streams use zero-area notifications on Buninu versions that support them', async () => {
+ const {EventEmitter}=await import('node:events');
+ for (const [Browser, notificationOnly] of [
+  ['Buninu/0.5.1',false], ['Buninu/0.6.0',true], ['Buninu/0.12.0',true], ['HeadlessChrome/142.0.0.0',false],
+ ]) {
+  const client=new EventEmitter(), calls=[];
+  client.versionInfo={Browser};
+  client.send=async(method,params)=>{calls.push({method,params});return {};};
+  const policy={format:'jpeg',async capture(){return {data:'full-'+this.format};}};
+  const stream=await startScreencast(client,{width:800,height:600,format:policy.format,capturePolicy:policy,onFrame:()=>{}});
+  try {
+   const first=calls.find(c=>c.method==='Page.startScreencast').params;
+   expect(first.clip.width).toBe(notificationOnly?0:200);
+   expect(first.format).toBe(notificationOnly?'png':'jpeg');
+   await Bun.sleep(10);
+   policy.format='png';
+   await stream.forceCapture();
+   const fallback=calls.filter(c=>c.method==='Page.startScreencast').at(-1).params;
+   expect(fallback.clip.width).toBe(notificationOnly?0:200);
+  } finally {stream.cleanup();}
+ }
 });
 
 test('optional clip metrics do not retry and block initial format negotiation', async () => {
