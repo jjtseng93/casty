@@ -24,13 +24,13 @@ test('IME-processed Space sends one key press and a matching char, never insertT
 
 function fixture(options={}){
  const calls=[],client=new EventEmitter();
- client.send=async(method,params)=>{calls.push({method,params});await options.beforeReply?.(method,params);if(method==='Page.getNavigationHistory')return {currentIndex:0,entries:[{id:1,url:'https://example.com'}]};return {};};
+ client.send=async(method,params)=>{calls.push({method,params});await options.beforeReply?.(method,params);if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'main'}}};if(method==='Page.getNavigationHistory')return {currentIndex:0,entries:[{id:1,url:'https://example.com'}]};return {};};
  const bar=new UrlBar({history:new PromptHistory(null),commandEntry:options.noShortcuts});bar.native=true;bar.render=()=>{};
  let quit=0,copied='';
  const controller=startInputHandling(client,1,1,1,{'ctrl+q':'quit','ctrl+e':'command','ctrl+r':'reload','ctrl+v':'paste'},()=>{},null,{},
  {...options,native:{urlBar:bar,quit:()=>quit++,clipboardWrite:text=>{copied=text;},clipboardRead:async()=> '貼上文字'}});
  const key=(letter,modifiers=2,eventType=1)=>controller.dispatchNative('',{key:letter,code:'Key'+letter.toUpperCase(),keyCode:letter.toUpperCase().charCodeAt(0),modifiers,eventType});
- return {controller,calls,bar,key,get quit(){return quit;},get copied(){return copied;}};
+ return {controller,client,calls,bar,key,get quit(){return quit;},get copied(){return copied;}};
 }
 test('native adapter imports and shares custom bindings, readonly guards, clipboard and editor commands',async()=>{
  expect(typeof runWin32).toBe('function');const f=fixture({readonly:true});
@@ -202,5 +202,31 @@ test('paired native characters use CDP char while IME commits retain insertText'
   expect(f.calls.some(c=>c.method==='Input.insertText')).toBe(false);
   await f.controller.dispatchNativeText('中文');
   expect(f.calls.at(-1)).toMatchObject({method:'Input.insertText',params:{text:'中文'}});
+ }finally{f.controller.dispose();}
+});
+
+
+test('address bar follows same-document navigation in the main frame only', () => {
+ const f=fixture();
+ try {
+  const home='http://localhost/', commits=home+'commits/main/';
+  f.client.emit('Page.frameNavigated',{frame:{id:'main',url:home}});
+  f.client.emit('Page.loadEventFired',{});
+  f.client.emit('Page.navigatedWithinDocument',{frameId:'main',url:commits});
+  f.client.emit('Page.navigatedWithinDocument',{frameId:'child',url:home+'child'});
+  expect(f.bar.currentUrl).toBe(commits);
+  expect(f.bar.loading).toBe(false);
+ }finally{f.controller.dispose();}
+});
+
+test('attached address bar handles history changes before its first frameNavigated event', async () => {
+ const f=fixture();
+ try {
+  const url='http://localhost/commits/main/';
+  f.client.emit('Page.navigatedWithinDocument',{frameId:'main',url});
+  f.client.emit('Page.navigatedWithinDocument',{frameId:'child',url:'http://localhost/child'});
+  await Bun.sleep(0);
+  expect(f.bar.currentUrl).toBe(url);
+  expect(f.calls.filter(({method})=>method==='Page.getFrameTree')).toHaveLength(1);
  }finally{f.controller.dispose();}
 });
